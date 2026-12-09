@@ -1,8 +1,8 @@
-import { signal } from 'kensington';
+import { effect, signal } from 'kensington';
 import { getOrCreateRowState } from './state.js';
 
 const ids = signal<string[]>([], 'ids');
 
-// Calls getOrCreateRowState from inside a reactive callback. Without the
+// Calls getOrCreateRowState from inside a standalone effect. Without the
 // suppression comments in state.ts, every lazy signal() there would be flagged.
-export const rows = ids.transform(list => list.map(id => getOrCreateRowState(id)), 'rows');
+export const rows = effect(() => ids.get().map(id => getOrCreateRowState(id)));

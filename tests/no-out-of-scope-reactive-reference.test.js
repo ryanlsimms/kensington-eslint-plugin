@@ -5,6 +5,14 @@ const tester = new RuleTester({ languageOptions: { ecmaVersion: 2022, sourceType
 
 tester.run('no-out-of-scope-reactive-reference', rule, {
   valid: [
+    `import { signal, t } from 'kensington';
+     function render() {
+       const open = signal(false);
+       let local;
+       local = open;
+       return t.div(local);
+     }
+     state.transform(render);`,
     // computed consumed inline with .get()
     `import { computed, signal } from 'kensington';
      const items = signal([{ id: 'a', v: 1 }]);
@@ -119,6 +127,23 @@ tester.run('no-out-of-scope-reactive-reference', rule, {
   ],
 
   invalid: [
+    {
+      code: `import { signal, t } from 'kensington';
+             let outside;
+             function render() {
+               const open = signal(false);
+               outside = open;
+               return t.div(open);
+             }
+             state.transform(render);`,
+      errors: [{ messageId: 'escapeAssign' }],
+    },
+    {
+      code: `import { computed } from 'kensington';
+             let outside;
+             items.mapWithKey('id', item => { outside = computed(() => item.name); });`,
+      errors: [{ messageId: 'escapeAssign' }],
+    },
     // signal instance assigned to a module-level cache and returned from a
     // nested map callback. The return-from-nested-fn pattern is the escape.
     {

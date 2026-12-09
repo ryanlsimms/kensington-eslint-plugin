@@ -40,125 +40,40 @@ tester.run('no-helper-function-trap', rule, {
     `import { effect } from 'kensington';
      function onSave() { localStorage.setItem('saved', '1'); }
      effect(() => onSave());`,
+
+    `import { signal, computed, t } from 'kensington';
+     function renderPage(page) {
+       const open = signal(false);
+       const label = computed(() => open.get() ? page.title : '');
+       return t.section(label);
+     }
+     state.transform(renderPage);
+     const list = items.mapWithKey('id', item => renderPage(item));
+     const view = computed(() => renderPage(state.get()));`,
+
+    `import { computed, effect, signal } from 'kensington';
+     function render() { return signal(false); }
+     effect(() => { computed(() => render()); });`,
   ],
 
   invalid: [
-    // Classic mapWithKey + helper with single-call arrow.
-    {
-      code: `import { signal } from 'kensington';
-             function row(item) { const open = signal(false); return open; }
-             const list = items.mapWithKey('id', item => row(item));`,
-      errors: [{ messageId: 'helperFunctionTrap' }],
-    },
-
-    // Bare-identifier callback to mapWithKey.
-    {
-      code: `import { signal } from 'kensington';
-             function row(item) { const open = signal(false); return open; }
-             const list = items.mapWithKey('id', row);`,
-      errors: [{ messageId: 'helperFunctionTrap' }],
-    },
-
-    // computed-wrapped UI variant. cell() is called inside an outer
-    // computed via list.map(a => cell(a)) — wrapped through a non-reactive
-    // method but still on the call stack.
-    {
-      code: `import { computed, signal } from 'kensington';
-             function cell(addr) { const isActive = computed(() => addr === 'A1'); return isActive; }
-             const body = computed(() => list.map(a => cell(a)));`,
-      errors: [{ messageId: 'helperFunctionTrap' }],
-    },
-
-    // Transitive: outer -> inner -> unkeyed primitive.
-    {
-      code: `import { signal } from 'kensington';
-             function innerHelper(x) { const s = signal(0); return s; }
-             function outerHelper(x) { return innerHelper(x); }
-             const list = items.mapWithKey('id', x => outerHelper(x));`,
-      errors: [{ messageId: 'helperFunctionTrap' }],
-    },
-
-    // .transform() unkeyed inside helper called from mapWithKey.
-    {
-      code: `import { computed } from 'kensington';
-             function row(item) { return item.flag.transform(v => v ? 'on' : 'off'); }
-             const list = items.mapWithKey('id', item => row(item));`,
-      errors: [{ messageId: 'helperFunctionTrap' }],
-    },
-
-    // Helper passed as bare identifier to .transform().
-    {
-      code: `import { signal } from 'kensington';
-             function expand(v) { const s = signal(v); return s; }
-             const derived = base.transform(expand);`,
-      errors: [{ messageId: 'helperFunctionTrap' }],
-    },
-
-    // Helper passed via single-call arrow to .transform().
-    {
-      code: `import { signal } from 'kensington';
-             function expand(v) { const s = signal(v); return s; }
-             const derived = base.transform(v => expand(v));`,
-      errors: [{ messageId: 'helperFunctionTrap' }],
-    },
-
-    // Helper passed via bare identifier to computed().
-    {
-      code: `import { computed, signal } from 'kensington';
-             function derive() { const s = signal(0); return s.get(); }
-             const c = computed(derive);`,
-      errors: [{ messageId: 'helperFunctionTrap' }],
-    },
-
-    // Helper passed to effect() should be reactive entry point too.
     {
       code: `import { effect, signal } from 'kensington';
              function tick() { const c = signal(0); c.set(1); }
              effect(() => tick());`,
       errors: [{ messageId: 'helperFunctionTrap' }],
     },
-
-    // Const-assigned arrow helper.
     {
-      code: `import { signal } from 'kensington';
-             const row = item => { const s = signal(0); return s; };
-             const list = items.mapWithKey('id', item => row(item));`,
-      errors: [{ messageId: 'helperFunctionTrap' }],
-    },
-
-    // Renamed import. signal -> sig.
-    {
-      code: `import { signal as sig } from 'kensington';
-             function row(item) { const s = sig(0); return s; }
-             const list = items.mapWithKey('id', item => row(item));`,
-      errors: [{ messageId: 'helperFunctionTrap' }],
-    },
-
-    // Multiple unkeyed primitives inside one helper -> one report each.
-    {
-      code: `import { computed, signal } from 'kensington';
-             function row(item) {
-               const a = signal(0);
-               const b = computed(() => 1);
-               const c = item.flag.transform(v => v);
-               return [a, b, c];
-             }
-             const list = items.mapWithKey('id', row);`,
+      code: `import { effect, signal, computed } from 'kensington/reactive';
+             function allocate() { signal(0, 'ignored'); computed(() => 1); value.transform(x => x); }
+             function tick() { allocate(); }
+             state.transform(allocate);
+             effect(tick);`,
       errors: [
         { messageId: 'helperFunctionTrap' },
         { messageId: 'helperFunctionTrap' },
         { messageId: 'helperFunctionTrap' },
       ],
-    },
-
-    // Helper called from BOTH reactive and non-reactive sites. Still reports
-    // because reaching it from any reactive path is enough.
-    {
-      code: `import { signal } from 'kensington';
-             function row(item) { const s = signal(0); return s; }
-             const standalone = row({ id: 'x' });
-             const list = items.mapWithKey('id', item => row(item));`,
-      errors: [{ messageId: 'helperFunctionTrap' }],
     },
 
     // liveSignal lazy-registry helper called from a reactive callback.

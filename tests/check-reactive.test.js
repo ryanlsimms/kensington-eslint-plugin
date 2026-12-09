@@ -11,13 +11,14 @@ function findingsAt(findings, fileSuffix) {
   return findings.filter(f => f.file.endsWith(fileSuffix));
 }
 
-test('single-file helper trap is reported', () => {
+test('a keyed renderer can create run-local state in a helper', () => {
   const { findings } = analyzeProject([join(fixtures, 'single-file')]);
-  // signal() inside row(), reachable via mapWithKey mapFn in the same file.
-  const hits = findingsAt(findings, 'single-file/main.ts');
-  assert.equal(hits.length, 1, JSON.stringify(findings, null, 2));
-  assert.equal(hits[0].fnName, 'row');
-  assert.equal(hits[0].primitive, 'signal');
+  assert.deepEqual(findings, []);
+});
+
+test('a transform can call a render helper in another file', () => {
+  const { findings } = analyzeProject([join(fixtures, 'render')]);
+  assert.deepEqual(findings, []);
 });
 
 test('cross-file helper trap is reported', () => {
@@ -31,7 +32,7 @@ test('cross-file helper trap is reported', () => {
   assert.ok(hits[0].reason.includes('grid'), `reason was: ${hits[0].reason}`);
 });
 
-test('cross-file: grid.ts itself has no findings (outer computed is keyed)', () => {
+test('cross-file: grid.ts points to the allocation in the effect helper', () => {
   const { findings } = analyzeProject([join(fixtures, 'cross-file')]);
   const hits = findingsAt(findings, 'cross-file/grid.ts');
   assert.equal(hits.length, 0, JSON.stringify(findings, null, 2));
@@ -179,8 +180,5 @@ test('multiple roots are scanned together', () => {
     join(fixtures, 'cross-file'),
   ]);
   assert.equal(fileCount, 3); // 1 + 2
-  // Should find both the single-file row() and the cross-file cell().
-  assert.ok(findings.length >= 2, JSON.stringify(findings, null, 2));
-  assert.ok(findings.some(f => f.fnName === 'row'));
-  assert.ok(findings.some(f => f.fnName === 'cell'));
+  assert.deepEqual(findings.map(f => f.fnName), ['cell']);
 });

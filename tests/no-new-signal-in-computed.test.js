@@ -5,6 +5,11 @@ const tester = new RuleTester({ languageOptions: { ecmaVersion: 2022, sourceType
 
 tester.run('no-new-signal-in-computed', rule, {
   valid: [
+    {
+      code: `import { computed, signal } from 'kensington';
+             const view = computed(() => { const open = signal(false); return open.get(); });`,
+      options: [{ allowRunLocal: true }],
+    },
     // signal declared outside computed — correct pattern
     `import { computed, signal } from 'kensington';
      const x = signal(0);
@@ -29,6 +34,13 @@ tester.run('no-new-signal-in-computed', rule, {
   ],
 
   invalid: [
+    {
+      code: `import { computed } from 'kensington';
+             import { liveSignal } from 'kensington/live';
+             const view = computed(() => liveSignal(0, 'state').get());`,
+      options: [{ allowRunLocal: true }],
+      errors: [{ messageId: 'noLiveSignalInComputed' }],
+    },
     // unkeyed signal() directly inside computed callback
     {
       code: `import { computed, signal } from 'kensington';

@@ -1,13 +1,5 @@
-// Reports unkeyed signal() calls inside a computed() callback. Kensington handles the
-// unkeyed case correctly via reconciler-driven node replacement, but local signal state
-// resets to the initial value on every outer re-render and DOM identity is not preserved.
-// Pass a stable key as the second argument (e.g. signal(false, item.id)) to scope the
-// signal to the surrounding computed so the same instance is reused across re-runs.
-//
-// Also reports liveSignal() calls inside a computed() body. liveSignal always has a name
-// as its second argument so the key-presence check doesn't apply, but the lazy-registry
-// creation on first sight still happens inside the reactive scope and trips the runtime
-// warning. The fix is to eager-seed via queueMicrotask outside the reactive scope.
+// The optional plain-signal check enforces stable state across recomputations.
+// The built-in presets allow run-local signals and still check liveSignal.
 import { isKensingtonLiveSource } from './_utils.js';
 
 export default {
@@ -16,6 +8,11 @@ export default {
     docs: {
       description: 'require a stable key for signal() and flag liveSignal() inside a computed() body',
     },
+    schema: [{
+      type: 'object',
+      properties: { allowRunLocal: { type: 'boolean' } },
+      additionalProperties: false,
+    }],
     messages: {
       noNewSignalInComputed:
         'signal() called inside a computed() body without a key. Local state resets on ' +
@@ -31,6 +28,7 @@ export default {
   },
 
   create(context) {
+    const allowRunLocal = context.options[0]?.allowRunLocal === true;
     const signalNames = new Set();
     const liveSignalNames = new Set();
     const computedNames = new Set();
@@ -89,7 +87,7 @@ export default {
         // liveSignal: the second arg is always a name, but the lazy-registry
         // creation still happens inside the reactive scope on first sight,
         // so the trap applies regardless of args length.
-        if (isPlainSignal && node.arguments.length >= 2) { return; }
+        if (isPlainSignal && (allowRunLocal || node.arguments.length >= 2)) { return; }
 
         for (let i = fnStack.length - 1; i >= 0; i--) {
           if (fnStack[i] === 'computed') {

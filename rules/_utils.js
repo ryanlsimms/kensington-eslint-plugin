@@ -14,6 +14,21 @@ export function isKensingtonLiveSource(value) {
   return KENSINGTON_LIVE_SOURCES.has(value);
 }
 
+// Classify the function argument of a Kensington reactive callback.
+export function getReactiveCallback(node, computedNames, effectNames) {
+  if (node?.type !== 'CallExpression') { return null; }
+  const { callee, arguments: args } = node;
+  if (callee.type === 'Identifier') {
+    if (effectNames.has(callee.name)) { return { kind: 'effect', arg: args[0], name: 'effect()' }; }
+    if (computedNames.has(callee.name)) { return { kind: 'render', arg: args[0], name: 'computed()' }; }
+  }
+  if (callee.type === 'MemberExpression' && !callee.computed && callee.property.type === 'Identifier') {
+    if (callee.property.name === 'transform') { return { kind: 'render', arg: args[0], name: '.transform()' }; }
+    if (callee.property.name === 'mapWithKey') { return { kind: 'render', arg: args[1], name: 'mapWithKey()' }; }
+  }
+  return null;
+}
+
 // HTML boolean attributes per the WHATWG HTML spec. Kebab-case form is the
 // attribute name; camelCase keys (e.g. `formNoValidate`) also match because the
 // tag-call check looks at the key text after camel-to-kebab conversion.

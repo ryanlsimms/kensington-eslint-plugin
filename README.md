@@ -42,7 +42,7 @@ export default [
 ];
 ```
 
-The `strict` config opts in to maximum-safety reactive correctness. It extends `recommended`, promotes every reactive-correctness `warn` rule to `error`, and adds `no-helper-function-trap` at `error` (single-file call-graph analysis that catches unkeyed `signal()` / `computed()` / `.transform()` inside helpers reachable from a reactive callback — the trap most lexical rules miss).
+The `strict` config opts in to maximum-safety reactive correctness. It extends `recommended`, promotes every reactive-correctness `warn` rule to `error`, and checks reactive allocation in helpers called from standalone effects at `error`.
 
 ```js
 import kensington from 'kensington-eslint-plugin';
@@ -127,16 +127,16 @@ Because this is a standard ESLint plugin, it works anywhere ESLint runs with no 
 | [`prefer-value-in-async`](#prefer-value-in-async) | Prefer `.value` over `.get()` inside async callbacks within an `effect()` | warn | error |
 | [`prefer-subscribe-in-effect`](#prefer-subscribe-in-effect) | Prefer `.subscribe()` for trigger-only `.get()` calls inside an `effect()` | warn | error |
 | [`no-new-computed-in-effect`](#no-new-computed-in-effect) | Disallow creating a new `computed()` inside an `effect()` body | error | error |
-| [`no-new-signal-in-computed`](#no-new-signal-in-computed) | Require a stable key for `signal()` calls inside a `computed()` body | error | error |
+| [`no-new-signal-in-computed`](#no-new-signal-in-computed) | Flag `liveSignal()` inside a computed. Optionally require a key for ordinary signals | error | error |
 | [`no-unsafe-literal`](#no-unsafe-literal) | Disallow `.unsafeLiteral()` calls that bypass XSS protection | error | error |
 | [`no-new-computed-in-computed`](#no-new-computed-in-computed) | Require a stable key for `computed()` and `.transform()` calls inside a `computed()` body (**deprecated**. use `no-out-of-scope-reactive-reference`) | off | off |
-| [`no-out-of-scope-reactive-reference`](#no-out-of-scope-reactive-reference) | Disallow referencing a `signal()`, `computed()`, or `.transform()` from outside the computed scope where it was created | warn | error |
+| [`no-out-of-scope-reactive-reference`](#no-out-of-scope-reactive-reference) | Disallow referencing a `signal()`, `computed()`, or `.transform()` from outside the render that owns it | warn | error |
 | [`no-effect-in-effect`](#no-effect-in-effect) | Disallow creating a new `effect()` inside an `effect()` body | error | error |
 | [`no-async-effect`](#no-async-effect) | Disallow async callbacks passed to `effect()` or `tag.effect()` | error | error |
 | [`no-async-computed`](#no-async-computed) | Disallow async callbacks passed to `computed()` | error | error |
 | [`no-async-set`](#no-async-set) | Disallow passing an async function to `.set()` on a signal | error | error |
-| [`no-helper-function-trap`](#no-helper-function-trap) | Require a stable key for `signal()`/`computed()`/`.transform()` inside helpers reachable from a reactive callback in the same file | warn | error |
-| [`require-reactive-key`](#require-reactive-key) | Require a stable key on every `signal()`/`computed()`/`.transform()` call site, regardless of context | off | error |
+| [`no-helper-function-trap`](#no-helper-function-trap) | Flag allocating reactive state in effect helpers and calling `liveSignal()` in reactive helpers | warn | error |
+| [`require-reactive-key`](#require-reactive-key) | Require a stable key on every `signal()`/`computed()`/`.transform()` call site | off | off |
 | [`prefer-boolean-attribute-true`](#prefer-boolean-attribute-true) | Prefer `true` over `''` for boolean HTML attributes | style | style |
 | [`prefer-camelcase-attrs`](#prefer-camelcase-attrs) | Prefer camelCase identifier keys over quoted kebab-case | style | style |
 | [`prefer-style-object`](#prefer-style-object) | Prefer a `style` object over a CSS string | style | style |
@@ -379,21 +379,9 @@ effect(() => { console.log(doubled.get()); });
 
 ### `no-new-signal-in-computed`
 
-Creating `signal()` inside `computed()` creates a new orphaned signal on every recompute.
+The recommended and strict presets use `{ allowRunLocal: true }`. Ordinary signals created inside a computed belong to that run and start fresh when it reruns. Use a stable key for state that should persist. The default for explicit rule configuration is `allowRunLocal: false` for projects that require keys.
 
-```js
-// Bad
-const c = computed(() => {
-  const temp = signal(0); // error. Orphaned every recompute.
-  return temp.get() + base.get();
-});
-
-// Good
-const temp = signal(0);
-const c = computed(() => temp.get() + base.get());
-```
-
-Also fires for `liveSignal()` calls inside a `computed()` body, from any of `kensington/live`, `kensington/live/client`, or `kensington/live/server`. liveSignal's second argument is always a name (not optional), so the rule fires regardless of args length. The trap is the first-call lazy creation inside the reactive scope.
+The rule continues to catch lazy `liveSignal()` creation inside computed callbacks for all Kensington Live entry points.
 
 ```js
 // Bad
@@ -611,30 +599,7 @@ user.set(next);
 
 ### `no-helper-function-trap`
 
-Catches the call-stack version of the helper-function trap that the existing `no-new-signal-in-computed` and `no-new-computed-in-computed` rules miss. Those rules only flag lexical positions (the call is written directly inside a `computed(() => ...)` body in the source). This rule does single-file call-graph analysis. For every `signal()`/`computed()`/`.transform()` call without a key inside a named function, the rule checks whether that function is reachable (directly or transitively) from a reactive callback in the same file. Reactive callbacks recognized. function args to `computed(fn)`, `effect(fn)`, `signal.transform(fn)`, and `signal.mapWithKey(key, fn)`. Both inline arrow callbacks (`mapWithKey('id', x => row(x))`) and bare-identifier callbacks (`mapWithKey('id', row)`) are recognized.
-
-```js
-// Bad. row() is a plain helper, so signal() looks top-level in the source,
-// but row() is called from inside mapWithKey's mapFn. The signal runs in the
-// per-key computed at runtime.
-function row(item) {
-  const highlight = signal(false);
-  return t.li({ class: highlight }, item.name);
-}
-const list = items.mapWithKey('id', item => row(item));
-
-// Good. Key scopes the signal to the surrounding computed so the same
-// instance is reused across re-runs.
-function row(item) {
-  const highlight = signal(false, item.id);
-  return t.li({ class: highlight }, item.name);
-}
-const list = items.mapWithKey('id', item => row(item));
-```
-
-Single-file analysis only. A helper defined in `cell.ts` and called from a reactive callback in `grid.ts` is NOT flagged by this rule on `cell.ts` (the call site is invisible). For cross-file coverage use `require-reactive-key`, which flags every unkeyed call site regardless of context.
-
-False-positive surface. Helpers reachable from a reactive callback are flagged, even if they are ALSO called from non-reactive sites. The conservative choice is correct: if any call path enters a reactive scope, the key is needed.
+This rule follows helper calls within one file. It flags `signal()`, `computed()`, and `.transform()` created by helpers reached from a standalone `effect()`. A helper reached from a computed, transform, or keyed row can create run-local state. If the same helper also runs from an effect, the rule reports that path.
 
 Also fires for `liveSignal()` calls inside such helpers, from any of `kensington/live`, `kensington/live/client`, or `kensington/live/server`. The trap is the same shape (first-call lazy creation inside the surrounding reactive scope), and liveSignal's second argument is always a name (not optional), so the rule fires regardless of args length. The fix is to declare the liveSignal at module scope, or eager-seed it via `queueMicrotask` outside the reactive scope.
 
@@ -664,7 +629,7 @@ const list = items.mapWithKey('id', item => getRow(item.id));
 
 ### `require-reactive-key`
 
-Paranoid mode. Flags every unkeyed `signal()`/`computed()`/`.transform()` call site, full stop. Keys are no-ops at module scope (the key argument is ignored when not inside a reactive scope) and required inside reactive scopes, so passing one always is safer than auditing call-site reachability.
+Paranoid mode. Flags every unkeyed `signal()`/`computed()`/`.transform()` call site, full stop. Keys retain identity across computed runs. Enable this optional rule only if your project wants keys on every call.
 
 ```js
 // Flagged. Pass a key.

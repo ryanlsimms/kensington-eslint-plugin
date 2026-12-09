@@ -22,14 +22,10 @@
 // graph across imports (named imports, default imports, re-exports, and
 // re-export-all), and reports two kinds of findings:
 //
-//   1. Unkeyed reactive primitive inside a reachable helper.
-//      Any signal(), computed(), or .transform() call site (no key argument)
-//      inside a NAMED function that is reachable from a reactive callback
-//      (computed(fn), effect(fn), signal.transform(fn), signal.mapWithKey(key,
-//      mapFn)) anywhere in the project. The kensington-eslint-plugin rule
-//      `no-helper-function-trap` catches this for helpers defined in the same
-//      file as the reactive callback. This script catches the cross-file case
-//      where the helper is imported.
+//   1. Reactive allocation inside an effect helper.
+//      A signal(), computed(), or .transform() call in a named helper reached
+//      from a standalone effect. The ESLint rule covers same-file helpers.
+//      This script follows calls across files and re-exports.
 //
 //      Reported with kind: 'unkeyed-in-reactive-callback'.
 //
@@ -48,8 +44,7 @@
 //
 //      Reported with kind: 'duplicate-key-initial-mismatch'.
 //
-// Static analysis only. Both detectors require literal-string keys and
-// (for #2) primitive literal initials to fire. Dynamic keys built at runtime
+// The duplicate-key detector requires literal-string keys and primitive literal initials. Dynamic keys built at runtime
 // (`cell:${addr}`) and dynamic initials (getCurrentUser()) are uncatchable
 // statically; the kensington runtime emits paired throttled warnings for
 // those cases at call time.
@@ -115,6 +110,7 @@ import { readFileSync, statSync, readdirSync } from 'node:fs';
 import { resolve, dirname, join, extname, isAbsolute, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parse } from '@typescript-eslint/typescript-estree';
+import { getReactiveCallback } from '../rules/_utils.js';
 
 const SOURCE_EXTS = new Set(['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs']);
 const SKIP_DIRS = new Set(['node_modules', '.git', 'dist', 'build', 'cjs', '.next', '.wrangler', 'public', 'coverage']);
@@ -215,8 +211,8 @@ function resolveImportPath(fromFile, spec) {
 // Per-file record:
 //   imports: Map<localName, { sourceFile: string|null, exportedName: string }>
 //   exports: Map<exportedName, localName>   (exportedName 'default' for default exports)
-//   funcs:   Map<localName, { unkeyedCalls: [{loc, primitive}], callees: Set<localName> }>
-//   reactiveLocalEntries: Set<localName>    (function names passed as reactive callbacks within this file)
+//   funcs:   Map<localName, { allocations: [{loc, primitive}], callees: Set<localName> }>
+//   effectEntries: Set<localName>    (function names reached from standalone effects)
 
 function analyzeFile(file) {
   let src;
@@ -254,7 +250,7 @@ function analyzeFile(file) {
   const imports = new Map();
   const exports = new Map();
   const funcs = new Map();
-  const reactiveLocalEntries = new Set();
+  const effectEntries = new Set();
 
   // Kensington-imported reactive primitive names (local-alias resolution).
   const signalNames = new Set();
@@ -270,10 +266,7 @@ function analyzeFile(file) {
   // primitive initials.
   const keyedLiteralInits = [];
 
-  // Track which function we are currently inside (named/binding) and how
-  // deeply nested in a reactive callback we are.
-  const fnStack = []; // entries: { name | null, rec }
-  let reactiveDepth = 0;
+  const fnStack = []; // entries: { name, rec, kind }
 
   function currentFn() {
     return fnStack.length ? fnStack[fnStack.length - 1] : null;
@@ -281,7 +274,7 @@ function analyzeFile(file) {
 
   function ensureFunc(name) {
     if (!funcs.has(name)) {
-      funcs.set(name, { unkeyedCalls: [], callees: new Set() });
+      funcs.set(name, { allocations: [], callees: new Set() });
     }
     return funcs.get(name);
   }
@@ -307,27 +300,6 @@ function analyzeFile(file) {
     return null;
   }
 
-  function isReactiveCallback(node, parent) {
-    if (!parent || parent.type !== 'CallExpression') {
-      return false;
-    }
-    const callee = parent.callee;
-    if (callee.type === 'Identifier') {
-      if ((computedNames.has(callee.name) || effectNames.has(callee.name)) && parent.arguments[0] === node) {
-        return true;
-      }
-    }
-    if (callee.type === 'MemberExpression' && !callee.computed && callee.property.type === 'Identifier') {
-      if (callee.property.name === 'transform' && parent.arguments[0] === node) {
-        return true;
-      }
-      if (callee.property.name === 'mapWithKey' && parent.arguments[1] === node) {
-        return true;
-      }
-    }
-    return false;
-  }
-
   // Generic AST walker.
   function walk(node, parent) {
     if (!node || typeof node !== 'object') {
@@ -342,7 +314,6 @@ function analyzeFile(file) {
     }
 
     let pushedFrame = false;
-    let pushedDepth = false;
 
     // Enter
     if (node.type === 'ImportDeclaration') {
@@ -358,7 +329,7 @@ function analyzeFile(file) {
             continue;
           }
           imports.set(local, { sourceFile, exportedName: imported });
-          if (node.source.value === 'kensington') {
+          if (['kensington', 'kensington/reactive'].includes(node.source.value)) {
             if (imported === 'signal') { signalNames.add(local); }
             else if (imported === 'computed') { computedNames.add(local); }
             else if (imported === 'effect') { effectNames.add(local); }
@@ -417,13 +388,11 @@ function analyzeFile(file) {
 
     if (node.type === 'FunctionDeclaration' || node.type === 'FunctionExpression' || node.type === 'ArrowFunctionExpression') {
       const name = fnBindingName(node, parent);
-      const rec = name ? ensureFunc(name) : { unkeyedCalls: [], callees: new Set(), anonymous: true };
-      fnStack.push({ name, rec });
+      const rec = name ? ensureFunc(name) : { allocations: [], callees: new Set(), anonymous: true };
+      const callback = getReactiveCallback(parent, computedNames, effectNames);
+      const kind = callback?.arg === node ? callback.kind : currentFn()?.kind;
+      fnStack.push({ name, rec, kind });
       pushedFrame = true;
-      if (isReactiveCallback(node, parent)) {
-        reactiveDepth++;
-        pushedDepth = true;
-      }
     }
 
     if (node.type === 'CallExpression') {
@@ -439,13 +408,11 @@ function analyzeFile(file) {
     }
 
     // Exit
-    if (pushedDepth) { reactiveDepth--; }
     if (pushedFrame) { fnStack.pop(); }
   }
 
   function handleCall(node) {
     const callee = node.callee;
-    const hasKey = node.arguments.length >= 2;
 
     // Capture (literal-key, literal-initial) pairs for cross-file collision detection.
     // signal(initial, 'literal-key') and liveSignal(initial, 'literal-name') only.
@@ -470,29 +437,16 @@ function analyzeFile(file) {
       }
     }
 
-    // Reactive-callback bare-identifier detection (callback IS an identifier,
-    // not a function expression).
-    function detectBareIdent(arg, _reason) {
-      if (arg && arg.type === 'Identifier') {
-        reactiveLocalEntries.add(arg.name);
-      }
+    const callback = getReactiveCallback(node, computedNames, effectNames);
+    if (callback?.kind === 'effect' && callback.arg?.type === 'Identifier') {
+      effectEntries.add(callback.arg.name);
     }
-    if (callee.type === 'Identifier') {
-      if (computedNames.has(callee.name)) { detectBareIdent(node.arguments[0]); }
-      else if (effectNames.has(callee.name)) { detectBareIdent(node.arguments[0]); }
-    } else if (callee.type === 'MemberExpression' && !callee.computed && callee.property.type === 'Identifier') {
-      if (callee.property.name === 'transform') { detectBareIdent(node.arguments[0]); }
-      else if (callee.property.name === 'mapWithKey') { detectBareIdent(node.arguments[1]); }
-    }
-
-    // While we're lexically inside any reactive callback, every named-identifier
-    // call also makes that function a reactive entry point.
-    if (reactiveDepth > 0 && callee.type === 'Identifier') {
-      reactiveLocalEntries.add(callee.name);
-    }
-
-    // Record unkeyed reactive-primitive calls in the current named function.
     const fn = currentFn();
+    if (fn?.kind === 'effect' && callee.type === 'Identifier') {
+      effectEntries.add(callee.name);
+    }
+
+    // Record allocations so the call graph can report them only in effects.
     if (!fn || !fn.name || fn.rec.anonymous) {
       return;
     }
@@ -500,18 +454,18 @@ function analyzeFile(file) {
     if (suppressedLines.has(loc.line)) {
       return;
     }
-    if (callee.type === 'Identifier' && signalNames.has(callee.name) && !hasKey) {
-      fn.rec.unkeyedCalls.push({ loc, primitive: 'signal' });
-    } else if (callee.type === 'Identifier' && computedNames.has(callee.name) && !hasKey) {
-      fn.rec.unkeyedCalls.push({ loc, primitive: 'computed' });
+    if (callee.type === 'Identifier' && signalNames.has(callee.name)) {
+      fn.rec.allocations.push({ loc, primitive: 'signal' });
+    } else if (callee.type === 'Identifier' && computedNames.has(callee.name)) {
+      fn.rec.allocations.push({ loc, primitive: 'computed' });
     } else if (
       callee.type === 'MemberExpression'
       && !callee.computed
       && callee.property.type === 'Identifier'
       && callee.property.name === 'transform'
-      && !hasKey
+
     ) {
-      fn.rec.unkeyedCalls.push({ loc, primitive: '.transform' });
+      fn.rec.allocations.push({ loc, primitive: '.transform' });
     } else if (callee.type === 'Identifier') {
       fn.rec.callees.add(callee.name);
     }
@@ -519,7 +473,7 @@ function analyzeFile(file) {
 
   walk(ast, null);
 
-  return { file, imports, exports, funcs, reactiveLocalEntries, keyedLiteralInits };
+  return { file, imports, exports, funcs, effectEntries, keyedLiteralInits };
 }
 
 // === Cross-file resolution + propagation ===================================
@@ -581,12 +535,12 @@ function propagate(index) {
   const reachable = new Map(); // key 'file::fnName' -> reason string
   const queue = [];
   for (const [file, rec] of index) {
-    for (const local of rec.reactiveLocalEntries) {
+    for (const local of rec.effectEntries) {
       const r = resolveLocal(index, file, local);
       if (r) {
         const key = `${r.file}::${r.fnName}`;
         if (!reachable.has(key)) {
-          reachable.set(key, `entered via ${relPath(file)} reactive callback`);
+          reachable.set(key, `entered via ${relPath(file)} effect`);
           queue.push(r);
         }
       }
@@ -625,7 +579,7 @@ function report(index, reachable) {
       const key = `${file}::${fnName}`;
       if (!reachable.has(key)) { continue; }
       const reason = reachable.get(key);
-      for (const hit of fn.unkeyedCalls) {
+      for (const hit of fn.allocations) {
         findings.push({
           kind: 'unkeyed-in-reactive-callback',
           file: relPath(file),
@@ -719,8 +673,8 @@ function printHelp() {
     'kensington-check-reactive (EXPERIMENTAL, NOT YET RELEASED)\n'
     + '\n'
     + 'Cross-file static analyzer for two classes of kensington reactive bugs:\n'
-    + '  1. Unkeyed signal()/computed()/.transform() inside helpers reachable\n'
-    + '     from a reactive callback anywhere in the project.\n'
+    + '  1. signal()/computed()/.transform() allocations in helpers reached\n'
+    + '     from a standalone effect anywhere in the project.\n'
     + '  2. Duplicate signal(initial, KEY) or liveSignal(initial, NAME) calls\n'
     + '     with the same literal key/name but different primitive initials.\n'
     + '\n'
@@ -781,7 +735,7 @@ function main() {
           );
         } else {
           process.stdout.write(
-            `${f.file}:${f.line}:${f.column}: warning: ${f.primitive}() unkeyed in \`${f.fnName}\` (${f.reason})\n`,
+            `${f.file}:${f.line}:${f.column}: warning: ${f.primitive}() inside an effect helper \`${f.fnName}\` (${f.reason})\n`,
           );
         }
       }

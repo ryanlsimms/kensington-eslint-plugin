@@ -1,5 +1,5 @@
-import { computed, signal } from 'kensington';
+import { effect, signal } from 'kensington';
 import { cell } from './cell.js';
 
 const addresses = signal([], 'addrs');
-export const body = computed(() => addresses.get().map(a => cell(a)), 'body');
+export const body = effect(() => addresses.get().map(a => cell(a)));

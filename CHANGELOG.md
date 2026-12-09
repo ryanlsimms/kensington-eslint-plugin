@@ -12,6 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Allow run-local reactive state in computed, transform, and keyed-row callbacks and helpers. Flag state that escapes those callbacks and allocations in standalone effect helpers.
 - `no-async-effect` now recognizes tag-owned `.effect()` calls, fluent chains, static bracket access and optional chaining, as well as standalone imports from `kensington/reactive`.
 
 ## [0.6.1] - 2026-09-22

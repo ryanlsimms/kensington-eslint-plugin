@@ -77,7 +77,7 @@ plugin.configs.recommended = {
     'kensington/no-ignored-effect-return': 'warn',
     'kensington/prefer-value-in-async': 'warn',
     'kensington/no-new-computed-in-effect': 'error',
-    'kensington/no-new-signal-in-computed': 'error',
+    'kensington/no-new-signal-in-computed': ['error', { allowRunLocal: true }],
     'kensington/no-unsafe-literal': 'error',
     'kensington/no-effect-in-effect': 'error',
     'kensington/no-async-effect': 'error',

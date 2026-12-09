@@ -1,5 +1,7 @@
+import { getReactiveCallback } from './_utils.js';
+
 // Reports reactive primitives (signal, computed, .transform) that are created inside a
-// `computed()` callback and escape its scope. The owning computed can stop the inner
+// computed, transform, or keyed row callback and escape its scope. The owning computed can stop the inner
 // instance at any time (when its key isn't accessed during a re-run), so external
 // references silently drop subscribers and produce out-of-sync state.
 //
@@ -177,16 +179,16 @@ export default {
   meta: {
     type: 'suggestion',
     docs: {
-      description: 'disallow referencing a signal/computed/transform from outside the computed scope where it was created',
+      description: 'disallow reactive references that escape the render where they were created',
     },
     messages: {
       escapeReturn:
-        'Reactive primitive created inside a computed() escapes via a nested function\'s return value. '
-        + 'The instance is owned by the surrounding computed and may be stopped at any time. '
+        'Reactive primitive created inside a render escapes via a nested function\'s return value. '
+        + 'The instance is owned by the surrounding render and may be stopped at any time. '
         + 'Either consume inline (call .get()) or hoist the primitive to a parent scope so it has no owner.',
       escapeAssign:
-        'Reactive primitive created inside a computed() escapes via assignment to an outside-scope variable. '
-        + 'The instance is owned by the surrounding computed and may be stopped at any time. '
+        'Reactive primitive created inside a render escapes via assignment to an outside-scope variable. '
+        + 'The instance is owned by the surrounding render and may be stopped at any time. '
         + 'Either consume inline or hoist the primitive to a parent scope so it has no owner.',
     },
   },
@@ -195,12 +197,35 @@ export default {
     const signalNames = new Set();
     const computedNames = new Set();
     const effectNames = new Set();
-    // Each entry is { kind: 'computed'|'effect'|'other', node }. Innermost last.
-    const fnStack = [];
+    const callbacks = new WeakMap();
+    const allocations = [];
+
+    function findCallback(arg) {
+      if (!arg) { return null; }
+      if (arg.type !== 'Identifier') { return arg; }
+      const node = findBinding(arg)?.defs[0]?.node;
+      return node?.type === 'VariableDeclarator' ? node.init : node;
+    }
+
+    function findBinding(identifier) {
+      for (let scope = context.sourceCode.getScope(identifier); scope; scope = scope.upper) {
+        const binding = scope.set.get(identifier.name);
+        if (binding) { return binding; }
+      }
+      return null;
+    }
+
+    function isOutsideAssignment(ref, owner) {
+      const { parent } = unwrapContainers(ref);
+      const target = parent.left.type === 'MemberExpression' ? parent.left.object : parent.left;
+      const binding = findBinding(target);
+      const [start, end] = owner.range;
+      return !binding?.defs.some(({ node }) => node.range[0] >= start && node.range[1] <= end);
+    }
 
     return {
       ImportDeclaration(node) {
-        if (node.source.value !== 'kensington') { return; }
+        if (!['kensington', 'kensington/reactive'].includes(node.source.value)) { return; }
         for (const spec of node.specifiers) {
           if (spec.type !== 'ImportSpecifier') { continue; }
           if (spec.imported.name === 'signal') { signalNames.add(spec.local.name); }
@@ -209,30 +234,13 @@ export default {
         }
       },
 
-      ':matches(ArrowFunctionExpression, FunctionExpression)'(node) {
-        const { parent } = node;
-        if (
-          parent.type === 'CallExpression'
-          && parent.arguments[0] === node
-          && parent.callee.type === 'Identifier'
-        ) {
-          if (computedNames.has(parent.callee.name)) {
-            fnStack.push({ kind: 'computed', node });
-            return;
-          }
-          if (effectNames.has(parent.callee.name)) {
-            fnStack.push({ kind: 'effect', node });
-            return;
-          }
-        }
-        fnStack.push({ kind: 'other', node });
-      },
-
-      ':matches(ArrowFunctionExpression, FunctionExpression):exit'() {
-        fnStack.pop();
-      },
-
       CallExpression(node) {
+        const callback = getReactiveCallback(node, computedNames, effectNames);
+        const fn = findCallback(callback?.arg);
+        if (fn && (callback.kind === 'render' || !callbacks.has(fn))) {
+          callbacks.set(fn, callback.kind);
+        }
+
         // Is this a signal/computed/.transform call?
         const isSignalCall = node.callee.type === 'Identifier' && signalNames.has(node.callee.name);
         const isComputedCall = node.callee.type === 'Identifier' && computedNames.has(node.callee.name);
@@ -244,75 +252,77 @@ export default {
           return;
         }
 
-        // Must be inside a computed callback (innermost reactive frame). Inside
-        // an effect is a different rule's concern.
-        let computedFrame = null;
-        for (let i = fnStack.length - 1; i >= 0; i--) {
-          if (fnStack[i].kind === 'computed') { computedFrame = fnStack[i]; break; }
-          if (fnStack[i].kind === 'effect') { return; }
-        }
-        if (!computedFrame) { return; }
-        const computedCallback = computedFrame.node;
+        allocations.push(node);
+      },
 
-        // Direct-use safe patterns at the creation site.
-        if (
-          node.parent
-          && node.parent.type === 'MemberExpression'
-          && !node.parent.computed
-          && node.parent.object === node
-        ) {
-          return; // method chain
+      'Program:exit'() {
+        for (const node of allocations) {
+          let owner = node.parent;
+          while (owner && !callbacks.has(owner)) { owner = owner.parent; }
+          if (callbacks.get(owner) === 'render') { checkEscape(node, owner); }
         }
-        if (isTagArgument(node)) {
-          return; // tag content / attribute value
-        }
-
-        // If bound to a const inside the callback, classify each reference. Only
-        // flag if at least one reference is a clear escape (escape-return or
-        // escape-assign). Everything else is treated as safe.
-        if (
-          node.parent
-          && node.parent.type === 'VariableDeclarator'
-          && node.parent.init === node
-          && node.parent.id.type === 'Identifier'
-        ) {
-          const varName = node.parent.id.name;
-          const scope = context.sourceCode.getScope(node);
-          const variable = scope.variables.find(v => v.name === varName)
-            || scope.references.find(r => r.identifier.name === varName)?.resolved;
-          if (!variable) {
-            return; // can't analyze; trust the no-false-positives policy
-          }
-          for (const ref of variable.references) {
-            // Skip the declaration's own write reference.
-            if (ref.identifier === node.parent.id) { continue; }
-            const refNode = ref.identifier;
-            const verdict = classifyReference(refNode, computedCallback);
-            if (verdict === 'escape-return') {
-              context.report({ node: refNode, messageId: 'escapeReturn' });
-              return;
-            }
-            if (verdict === 'escape-assign') {
-              context.report({ node: refNode, messageId: 'escapeAssign' });
-              return;
-            }
-          }
-          return; // all references are safe (or unknown but trusted)
-        }
-
-        // Not bound to a const. Classify the creation site itself as if it were
-        // a reference (handles the inline return-from-map idiom).
-        const verdict = classifyReference(node, computedCallback);
-        if (verdict === 'escape-return') {
-          context.report({ node, messageId: 'escapeReturn' });
-          return;
-        }
-        if (verdict === 'escape-assign') {
-          context.report({ node, messageId: 'escapeAssign' });
-          return;
-        }
-        // 'safe' or 'unknown' → no report.
       },
     };
+
+    function checkEscape(node, computedCallback) {
+      // Direct-use safe patterns at the creation site.
+      if (
+        node.parent
+        && node.parent.type === 'MemberExpression'
+        && !node.parent.computed
+        && node.parent.object === node
+      ) {
+        return; // method chain
+      }
+      if (isTagArgument(node)) {
+        return; // tag content / attribute value
+      }
+
+      // If bound to a const inside the callback, classify each reference. Only
+      // flag if at least one reference is a clear escape (escape-return or
+      // escape-assign). Everything else is treated as safe.
+      if (
+        node.parent
+        && node.parent.type === 'VariableDeclarator'
+        && node.parent.init === node
+        && node.parent.id.type === 'Identifier'
+      ) {
+        const varName = node.parent.id.name;
+        const scope = context.sourceCode.getScope(node);
+        const variable = scope.variables.find(v => v.name === varName)
+          || scope.references.find(r => r.identifier.name === varName)?.resolved;
+        if (!variable) {
+          return; // can't analyze; trust the no-false-positives policy
+        }
+        for (const ref of variable.references) {
+          // Skip the declaration's own write reference.
+          if (ref.identifier === node.parent.id) { continue; }
+          const refNode = ref.identifier;
+          const verdict = classifyReference(refNode, computedCallback);
+          if (verdict === 'escape-return') {
+            context.report({ node: refNode, messageId: 'escapeReturn' });
+            return;
+          }
+          if (verdict === 'escape-assign' && isOutsideAssignment(refNode, computedCallback)) {
+            context.report({ node: refNode, messageId: 'escapeAssign' });
+            return;
+          }
+        }
+        return; // all references are safe (or unknown but trusted)
+      }
+
+      // Not bound to a const. Classify the creation site itself as if it were
+      // a reference (handles the inline return-from-map idiom).
+      const verdict = classifyReference(node, computedCallback);
+      if (verdict === 'escape-return') {
+        context.report({ node, messageId: 'escapeReturn' });
+        return;
+      }
+      if (verdict === 'escape-assign' && isOutsideAssignment(node, computedCallback)) {
+        context.report({ node, messageId: 'escapeAssign' });
+        return;
+      }
+      // 'safe' or 'unknown' → no report.
+    }
   },
 };
